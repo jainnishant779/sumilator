@@ -47,10 +47,13 @@ from core.models import (
 )
 from core.radio import RadioModel
 from core.energy import EnergyTracker
+from core.environment import ChannelModel, EnvironmentConfig
 from core.regulatory import RegulatoryEngine
 from core.mobility import RandomWaypointMobility, GaussMarkovMobility, LinearMobility
+from core.validator import ConfigValidator
 from protocols.lorawan import LoRaWANMAC
 from protocols.lorawan import LoRaPHY
+from protocols.collision import CollisionEngine, OnAirFrame
 
 
 class SimulationEngine(QObject):
@@ -124,6 +127,8 @@ class SimulationEngine(QObject):
         self.real_start_time: float = 0.0
         self.mobility_models: Dict[str, Any] = {}
         self.environment_settings: Dict[str, Any] = {}
+        self.channel_model: Optional[ChannelModel] = None
+        self.collision_engine = CollisionEngine()
 
     def initialize(self, devices: Dict[str, DeviceConfig],
                    connections: Dict[str, Connection],
@@ -157,6 +162,24 @@ class SimulationEngine(QObject):
         self.regulatory_engine = RegulatoryEngine(region)
         self.environment_settings = dict(environment_settings or {})
 
+        validation_results = ConfigValidator.validate_topology(self.devices, self.connections, region)
+        errors = [r for r in validation_results if r.severity == "error"]
+        warnings = [r for r in validation_results if r.severity == "warning"]
+
+        for res in warnings:
+            self.log_message.emit(
+                f"[VALIDATION][WARN] {res.parameter}: {res.message} -> {res.solution}"
+            )
+        for res in errors:
+            self.log_message.emit(
+                f"[VALIDATION][ERROR] {res.parameter}: {res.message} -> {res.solution}"
+            )
+        if errors:
+            raise ValueError(
+                "Invalid simulation configuration. "
+                f"Found {len(errors)} error(s)."
+            )
+
         # Reset state
         self.event_queue = []
         self.sim_time_ms = 0.0
@@ -169,6 +192,16 @@ class SimulationEngine(QObject):
         self.events_processed = 0
         self.mobility_models = {}
         self.lorawan_macs = {}
+        self.channel_model = None
+        self.collision_engine = CollisionEngine(
+            enable_capture=bool(self.environment_settings.get("capture_effect", True)),
+            capture_threshold_db=float(self.environment_settings.get("capture_threshold_db", 6.0)),
+            enable_cross_sf=bool(self.environment_settings.get("cross_sf_interference", True)),
+        )
+
+        # Initialize environment-aware channel model when settings are provided.
+        if self.environment_settings:
+            self.channel_model = ChannelModel(EnvironmentConfig.from_dict(self.environment_settings))
 
         # Create energy trackers
         self.energy_trackers = {}
@@ -990,13 +1023,40 @@ class SimulationEngine(QObject):
 
     def _handle_collision_check(self, event: SimulationEvent):
         """Check all active transmissions for pairwise collisions."""
+        if not bool(self.environment_settings.get("collision_detection", True)):
+            return
+
         for i in range(len(self.active_transmissions)):
             for j in range(i + 1, len(self.active_transmissions)):
                 pkt_a = self.active_transmissions[i]["packet"]
                 pkt_b = self.active_transmissions[j]["packet"]
-                collided, reason = RadioModel.check_collision(pkt_a, pkt_b)
-                if collided:
+                frame_a = OnAirFrame(
+                    tx_id=pkt_a.source_id,
+                    frame_id=pkt_a.id,
+                    start_ms=float(pkt_a.timestamp_ms),
+                    end_ms=float(pkt_a.timestamp_ms + pkt_a.airtime_ms),
+                    freq_mhz=float(pkt_a.frequency_mhz),
+                    sf=int(pkt_a.spreading_factor),
+                    bw_khz=float(pkt_a.bandwidth_khz),
+                    rssi_dbm=float(pkt_a.tx_power_dbm),
+                )
+                frame_b = OnAirFrame(
+                    tx_id=pkt_b.source_id,
+                    frame_id=pkt_b.id,
+                    start_ms=float(pkt_b.timestamp_ms),
+                    end_ms=float(pkt_b.timestamp_ms + pkt_b.airtime_ms),
+                    freq_mhz=float(pkt_b.frequency_mhz),
+                    sf=int(pkt_b.spreading_factor),
+                    bw_khz=float(pkt_b.bandwidth_khz),
+                    rssi_dbm=float(pkt_b.tx_power_dbm),
+                )
+
+                ab = self.collision_engine.check_pair(frame_a, frame_b)
+                ba = self.collision_engine.check_pair(frame_b, frame_a)
+
+                if ab.get("collided", False) and not ab.get("target_survives", True):
                     pkt_a.collided = True
+                if ba.get("collided", False) and not ba.get("target_survives", True):
                     pkt_b.collided = True
 
     def _handle_duty_reset(self, event: SimulationEvent):
@@ -1146,8 +1206,11 @@ class SimulationEngine(QObject):
             if not rx_dev:
                 continue
 
-            # Calculate link quality
-            link_info = RadioModel.assess_link_quality(sender, rx_dev)
+            # Calculate link quality (environment-aware if configured).
+            if self.channel_model is not None:
+                link_info = self.channel_model.compute_link(sender, rx_dev)
+            else:
+                link_info = RadioModel.assess_link_quality(sender, rx_dev)
 
             if link_info["link_active"]:
                 # Update connection stats
@@ -1163,18 +1226,49 @@ class SimulationEngine(QObject):
 
     def _check_collisions_for_packet(self, new_packet: Packet):
         """Check new packet against all active transmissions."""
+        if not bool(self.environment_settings.get("collision_detection", True)):
+            return
+
+        target = OnAirFrame(
+            tx_id=new_packet.source_id,
+            frame_id=new_packet.id,
+            start_ms=float(new_packet.timestamp_ms),
+            end_ms=float(new_packet.timestamp_ms + new_packet.airtime_ms),
+            freq_mhz=float(new_packet.frequency_mhz),
+            sf=int(new_packet.spreading_factor),
+            bw_khz=float(new_packet.bandwidth_khz),
+            # TX packet RSSI is unknown at this stage; tx power is a stable proxy.
+            rssi_dbm=float(new_packet.tx_power_dbm),
+        )
+
         for tx in self.active_transmissions:
             existing_pkt = tx["packet"]
             if existing_pkt.id == new_packet.id:
                 continue
 
-            collided, reason = RadioModel.check_collision(new_packet, existing_pkt)
-            if collided:
+            interferer = OnAirFrame(
+                tx_id=existing_pkt.source_id,
+                frame_id=existing_pkt.id,
+                start_ms=float(existing_pkt.timestamp_ms),
+                end_ms=float(existing_pkt.timestamp_ms + existing_pkt.airtime_ms),
+                freq_mhz=float(existing_pkt.frequency_mhz),
+                sf=int(existing_pkt.spreading_factor),
+                bw_khz=float(existing_pkt.bandwidth_khz),
+                rssi_dbm=float(existing_pkt.tx_power_dbm),
+            )
+
+            target_eval = self.collision_engine.check_pair(target, interferer)
+            interferer_eval = self.collision_engine.check_pair(interferer, target)
+
+            if target_eval.get("collided", False) and not target_eval.get("target_survives", True):
                 new_packet.collided = True
+            if interferer_eval.get("collided", False) and not interferer_eval.get("target_survives", True):
                 existing_pkt.collided = True
+
+            if target_eval.get("overlap", False):
                 self.log_message.emit(
-                    f"[COLLISION] {new_packet.source_id} ↔ "
-                    f"{existing_pkt.source_id}: {reason}"
+                    f"[COLLISION] {new_packet.source_id} ↔ {existing_pkt.source_id}: "
+                    f"{target_eval.get('type', 'unknown')}"
                 )
 
     def _schedule_node_death(self, device_id: str):

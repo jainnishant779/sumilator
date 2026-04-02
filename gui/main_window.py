@@ -245,14 +245,23 @@ class MainWindow(QMainWindow):
         # Pre-check regulatory legality for all devices before run.
         region = self.region_combo.currentText()
         self.simulation_engine = SimulationEngine()
-        self.simulation_engine.initialize(
-            devices=devices,
-            connections=conns,
-            duration_ms=float(config_options.get("duration_ms", 0.0)),
-            energy_tier=str(config_options.get("energy_tier", "linear")),
-            region=region,
-            environment_settings=self.environment_settings.to_dict(),
-        )
+        try:
+            self.simulation_engine.initialize(
+                devices=devices,
+                connections=conns,
+                duration_ms=float(config_options.get("duration_ms", 0.0)),
+                energy_tier=str(config_options.get("energy_tier", "linear")),
+                region=region,
+                environment_settings=self.environment_settings.to_dict(),
+            )
+        except ValueError as exc:
+            QMessageBox.critical(
+                self,
+                "Configuration Error",
+                f"Simulation configuration is invalid:\n{exc}",
+            )
+            self.simulation_engine = None
+            return
 
         self.simulation_engine.time_tick.connect(self.sim_controls.update_time)
         self.simulation_engine.time_tick.connect(lambda ms: self.status_time.setText(self._format_time(ms)))

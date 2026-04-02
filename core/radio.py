@@ -586,7 +586,7 @@ class RadioModel:
                                 coding_rate_str: str = "4/5",
                                 preamble_symbols: int = 8,
                                 explicit_header: bool = True,
-                                low_data_rate_optimize: bool = False,
+                                low_data_rate_optimize: Optional[bool] = None,
                                 crc: bool = True) -> float:
         """
         Calculate exact LoRa packet airtime using the Semtech formula.
@@ -624,7 +624,8 @@ class RadioModel:
             coding_rate_str: Coding rate string ("4/5" to "4/8").
             preamble_symbols: Number of preamble symbols (default 8).
             explicit_header: True for explicit header mode.
-            low_data_rate_optimize: Override LDR optimization flag.
+            low_data_rate_optimize: Override LDR optimization flag. If None,
+                it is auto-selected from symbol time (>16 ms).
             crc: True if CRC is included in the packet.
 
         Returns:
@@ -633,14 +634,18 @@ class RadioModel:
         sf = spreading_factor
         bw_hz = bandwidth_khz * 1000.0
 
-        # Auto-detect low data rate optimization
-        de = 1 if (sf >= 11 and bandwidth_khz == 125.0) else (1 if low_data_rate_optimize else 0)
+        # LoRa symbol duration in seconds.
+        t_sym = (2 ** sf) / bw_hz
+
+        # Semtech DE recommendation can be derived from symbol duration.
+        if low_data_rate_optimize is None:
+            de = 1 if t_sym > 0.016 else 0
+        else:
+            de = 1 if low_data_rate_optimize else 0
+
         h = 0 if explicit_header else 1
         crc_val = 1 if crc else 0
         cr = RadioModel.CODING_RATE_MAP.get(coding_rate_str, 1)
-
-        # Symbol time
-        t_sym = (2 ** sf) / bw_hz  # seconds
 
         # Preamble time
         t_preamble = (preamble_symbols + 4.25) * t_sym  # seconds

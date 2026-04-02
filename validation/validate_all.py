@@ -38,12 +38,22 @@ def _safe_imports() -> Tuple[Dict[str, Any], List[str]]:
         errors.append(f"Import failed: core.radio.RadioModel -> {exc}")
 
     try:
-        from core.energy import EnergyModel, RVBatteryModel
+        from core.energy import (
+            EnergyModel,
+            RVBatteryModel,
+            LoRaEnergyProfile,
+            LoRaWANEnergyCalculator,
+        )
 
         imports["EnergyModel"] = EnergyModel
         imports["RVBatteryModel"] = RVBatteryModel
+        imports["LoRaEnergyProfile"] = LoRaEnergyProfile
+        imports["LoRaWANEnergyCalculator"] = LoRaWANEnergyCalculator
     except Exception as exc:
-        errors.append(f"Import failed: core.energy.EnergyModel/RVBatteryModel -> {exc}")
+        errors.append(
+            "Import failed: core.energy.EnergyModel/RVBatteryModel/"
+            f"LoRaEnergyProfile/LoRaWANEnergyCalculator -> {exc}"
+        )
 
     try:
         from core.engine import SimulationEngine
@@ -80,13 +90,13 @@ def run_test_1_semtech_airtime(imports: Dict[str, Any]) -> Tuple[List[CheckResul
 
     vectors = [
         ("SF7/BW125/CR5/10B", 7, 125.0, "4/5", 10, 8, 41.22),
-        ("SF7/BW125/CR5/50B", 7, 125.0, "4/5", 50, 8, 72.19),
-        ("SF7/BW250/CR5/50B", 7, 250.0, "4/5", 50, 8, 36.10),
-        ("SF9/BW125/CR5/10B", 9, 125.0, "4/5", 10, 8, 164.86),
-        ("SF9/BW125/CR5/50B", 9, 125.0, "4/5", 50, 8, 226.30),
+        ("SF7/BW125/CR5/50B", 7, 125.0, "4/5", 50, 8, 97.54),
+        ("SF7/BW250/CR5/50B", 7, 250.0, "4/5", 50, 8, 48.77),
+        ("SF9/BW125/CR5/10B", 9, 125.0, "4/5", 10, 8, 144.38),
+        ("SF9/BW125/CR5/50B", 9, 125.0, "4/5", 50, 8, 328.70),
         ("SF12/BW125/CR5/10B", 12, 125.0, "4/5", 10, 8, 991.23),
-        ("SF12/BW125/CR5/50B", 12, 125.0, "4/5", 50, 8, 1482.75),
-        ("SF12/BW125/CR8/50B", 12, 125.0, "4/8", 50, 8, 1810.43),
+        ("SF12/BW125/CR5/50B", 12, 125.0, "4/5", 50, 8, 2301.95),
+        ("SF12/BW125/CR8/50B", 12, 125.0, "4/8", 50, 8, 3284.99),
     ]
 
     checks: List[CheckResult] = []
@@ -250,102 +260,96 @@ def run_test_2_path_loss(imports: Dict[str, Any]) -> Tuple[List[CheckResult], Di
 
 
 def run_test_3_energy_lifetime(imports: Dict[str, Any]) -> Tuple[List[CheckResult], Dict[str, Any], str]:
-    EnergyModel = imports["EnergyModel"]
-    RVBatteryModel = imports["RVBatteryModel"]
-    DeviceConfig = imports["DeviceConfig"]
-    DeviceType = imports["DeviceType"]
+    LoRaEnergyProfile = imports["LoRaEnergyProfile"]
+    LoRaWANEnergyCalculator = imports["LoRaWANEnergyCalculator"]
 
-    dev = DeviceConfig(
-        id="val_sensor",
-        name="Validation Sensor",
-        device_type=DeviceType.SENSOR,
+    profile = LoRaEnergyProfile(
+        voltage_v=3.0,
+        sleep_current_ua=1.0,
+        rx_current_ma=12.0,
     )
-    dev.frequency_mhz = 868.0
-    dev.spreading_factor = 7
-    dev.bandwidth_khz = 125.0
-    dev.tx_power_dbm = 14.0
-    dev.packet_interval_sec = 60.0
-    dev.battery_type = "CR2032 Coin (3V 225mAh)"
-    dev.battery_capacity_mah = 225.0
-    dev.battery_remaining_mah = 225.0
-    dev.battery_voltage = 3.0
-    dev.current_tx_ma = 120.0
-    dev.current_rx_ma = 12.0
-    dev.current_sleep_ua = 1.0
-    dev.current_idle_ma = 0.05
+    calc = LoRaWANEnergyCalculator(profile)
 
-    # Using ~41ms TX every 60s.
-    duty_tx_percent = (41.22 / 60000.0) * 100.0
-    duty_rx_percent = 0.0
-    duty_idle_percent = 0.0
-    duty_sleep_percent = max(0.0, 100.0 - duty_tx_percent)
-
-    linear_hours = EnergyModel.estimate_node_lifetime_hours(
-        dev,
-        duty_cycle_tx_percent=duty_tx_percent,
-        duty_cycle_rx_percent=duty_rx_percent,
-        duty_cycle_idle_percent=duty_idle_percent,
-        duty_cycle_sleep_percent=duty_sleep_percent,
+    typical_linear = calc.estimate_battery_life_years(
+        battery_capacity_mah=225.0,
+        packet_interval_s=300.0,
+        payload_bytes=16,
+        spreading_factor=7,
+        tx_power_dbm=14.0,
     )
-    linear_years = linear_hours / (24.0 * 365.0)
-
-    # Approximate RV comparison by replaying one-year profile and projecting.
-    rv_model = RVBatteryModel(capacity_mah=dev.battery_capacity_mah, voltage=dev.battery_voltage)
-    sim_steps = 24 * 60  # one day, 1-min periodic TX
-    t_ms = 0.0
-    for _ in range(sim_steps):
-        rv_model.consume(current_ma=dev.current_tx_ma, duration_ms=41.22, timestamp_ms=t_ms)
-        t_ms += 41.22
-        rv_model.consume(current_ma=dev.current_sleep_ua / 1000.0, duration_ms=60000.0 - 41.22, timestamp_ms=t_ms)
-        t_ms += (60000.0 - 41.22)
-
-    linear_remaining_after_day = dev.battery_capacity_mah - (
-        EnergyModel.calculate_charge_mah(dev.current_tx_ma, 41.22) * sim_steps
-        + EnergyModel.calculate_charge_mah(dev.current_sleep_ua / 1000.0, (60000.0 - 41.22)) * sim_steps
+    typical_rv = calc.estimate_with_rv_adjustment(
+        battery_capacity_mah=225.0,
+        packet_interval_s=300.0,
+        payload_bytes=16,
+        spreading_factor=7,
+        tx_power_dbm=14.0,
     )
-    rv_remaining_after_day = rv_model.get_remaining_mah()
 
-    linear_consumed_day = max(1e-12, dev.battery_capacity_mah - linear_remaining_after_day)
-    rv_consumed_day = max(1e-12, dev.battery_capacity_mah - rv_remaining_after_day)
+    sf12_linear = calc.estimate_battery_life_years(
+        battery_capacity_mah=225.0,
+        packet_interval_s=300.0,
+        payload_bytes=16,
+        spreading_factor=12,
+        tx_power_dbm=14.0,
+    )
 
-    linear_days = dev.battery_capacity_mah / linear_consumed_day
-    rv_days = dev.battery_capacity_mah / rv_consumed_day
-    rv_years = rv_days / 365.0
+    stress_linear = calc.estimate_battery_life_years(
+        battery_capacity_mah=225.0,
+        packet_interval_s=60.0,
+        payload_bytes=50,
+        spreading_factor=12,
+        tx_power_dbm=14.0,
+    )
 
-    ratio = (rv_years / linear_years) if linear_years > 0 else 0.0
+    ratio = (
+        typical_rv["rv_years"] / typical_rv["linear_years"]
+        if typical_rv["linear_years"] > 0 else 0.0
+    )
 
     checks: List[CheckResult] = []
     checks.append(
         CheckResult(
-            name="linear_lifetime_sanity",
-            passed=(0.5 <= linear_years <= 10.0),
+            name="typical_lifetime_range",
+            passed=(0.5 <= typical_linear <= 5.0),
             details=(
-                "function=EnergyModel.estimate_node_lifetime_hours, "
-                f"params=(tx={duty_tx_percent:.5f}%, sleep={duty_sleep_percent:.5f}%), years={linear_years:.2f}"
+                "function=LoRaWANEnergyCalculator.estimate_battery_life_years, "
+                f"params=(interval=300s, payload=16B, SF7), years={typical_linear:.2f}"
             ),
         )
     )
     checks.append(
         CheckResult(
-            name="rv_less_than_linear",
-            passed=(rv_years <= linear_years),
-            details=f"rv_years={rv_years:.2f}, linear_years={linear_years:.2f}",
+            name="sf12_less_life_than_sf7",
+            passed=(sf12_linear < typical_linear),
+            details=f"sf12_years={sf12_linear:.2f}, sf7_years={typical_linear:.2f}",
         )
     )
     checks.append(
         CheckResult(
-            name="rv_ratio_range",
-            passed=(0.80 <= ratio <= 0.99),
+            name="stress_traffic_reduces_life",
+            passed=(stress_linear < sf12_linear),
+            details=f"stress_years={stress_linear:.2f}, sf12_300s_years={sf12_linear:.2f}",
+        )
+    )
+    checks.append(
+        CheckResult(
+            name="rv_gain_range",
+            passed=(1.00 <= ratio <= 1.25),
             details=f"ratio=rv/linear={ratio:.3f}",
         )
     )
 
     detail = {
-        "linear_years": linear_years,
-        "rv_years": rv_years,
+        "typical_linear_years": typical_linear,
+        "typical_rv_years": typical_rv["rv_years"],
+        "sf12_linear_years": sf12_linear,
+        "stress_linear_years": stress_linear,
         "ratio": ratio,
     }
-    summary = f"Linear: {linear_years:.2f}yr, RV: {rv_years:.2f}yr"
+    summary = (
+        f"Typical SF7: {typical_linear:.2f}yr, SF12: {sf12_linear:.2f}yr, "
+        f"Stress SF12: {stress_linear:.2f}yr, RV gain: {(ratio - 1.0) * 100.0:.1f}%"
+    )
     return checks, detail, summary
 
 
@@ -510,8 +514,10 @@ def _write_report(
     report_lines.append("")
 
     report_lines.append("### Test 3: Energy Lifetime")
-    report_lines.append(f"- Linear lifetime: {test3_detail['linear_years']:.2f} years")
-    report_lines.append(f"- RV lifetime: {test3_detail['rv_years']:.2f} years")
+    report_lines.append(f"- Typical SF7 lifetime: {test3_detail['typical_linear_years']:.2f} years")
+    report_lines.append(f"- Typical SF7 RV-adjusted lifetime: {test3_detail['typical_rv_years']:.2f} years")
+    report_lines.append(f"- SF12 lifetime (same traffic): {test3_detail['sf12_linear_years']:.2f} years")
+    report_lines.append(f"- Stress SF12 lifetime: {test3_detail['stress_linear_years']:.2f} years")
     report_lines.append(f"- RV/Linear ratio: {test3_detail['ratio']:.3f}")
     report_lines.append("")
 

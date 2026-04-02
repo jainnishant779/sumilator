@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from typing import Dict, List, Tuple, Optional, Any
 
 from core.models import (
@@ -39,6 +40,174 @@ from core.models import (
     DeviceState,
     BATTERY_SPECS,
 )
+
+
+@dataclass
+class LoRaEnergyProfile:
+    """Realistic default current profile for a LoRaWAN class A end-device."""
+
+    voltage_v: float = 3.0
+    sleep_current_ua: float = 1.0
+    rx_current_ma: float = 12.0
+    # Typical RFM95/SX127x currents by TX power.
+    tx_current_map_ma: Dict[int, float] = None
+
+    def __post_init__(self) -> None:
+        if self.tx_current_map_ma is None:
+            self.tx_current_map_ma = {
+                2: 29.0,
+                5: 34.0,
+                8: 40.0,
+                11: 50.0,
+                14: 82.0,
+                17: 105.0,
+                20: 120.0,
+            }
+
+
+class LoRaWANEnergyCalculator:
+    """Cycle-based LoRaWAN energy estimator with optional RV-style adjustment."""
+
+    def __init__(self, profile: Optional[LoRaEnergyProfile] = None):
+        self.profile = profile or LoRaEnergyProfile()
+
+    def _get_tx_current_ma(self, tx_power_dbm: float) -> float:
+        pwr = int(round(tx_power_dbm))
+        keys = sorted(self.profile.tx_current_map_ma.keys())
+
+        if pwr <= keys[0]:
+            return self.profile.tx_current_map_ma[keys[0]]
+        if pwr >= keys[-1]:
+            return self.profile.tx_current_map_ma[keys[-1]]
+
+        # Linear interpolation between available calibration points.
+        for i in range(len(keys) - 1):
+            lo = keys[i]
+            hi = keys[i + 1]
+            if lo <= pwr <= hi:
+                lo_i = self.profile.tx_current_map_ma[lo]
+                hi_i = self.profile.tx_current_map_ma[hi]
+                alpha = (pwr - lo) / float(hi - lo)
+                return lo_i + alpha * (hi_i - lo_i)
+
+        return self.profile.tx_current_map_ma[14]
+
+    def calculate_cycle_consumption_mj(
+        self,
+        packet_interval_s: float,
+        payload_bytes: int,
+        spreading_factor: int,
+        bandwidth_khz: float = 125.0,
+        coding_rate_str: str = "4/5",
+        tx_power_dbm: float = 14.0,
+        rx_windows_per_uplink: int = 2,
+        rx_window_duration_ms: float = 128.0,
+    ) -> Dict[str, float]:
+        """Return per-cycle energy and timing breakdown for one uplink interval."""
+        from core.radio import RadioModel
+
+        airtime_ms = RadioModel.calculate_lora_airtime(
+            payload_bytes=payload_bytes,
+            spreading_factor=spreading_factor,
+            bandwidth_khz=bandwidth_khz,
+            coding_rate_str=coding_rate_str,
+            preamble_symbols=8,
+            explicit_header=True,
+            crc=True,
+            low_data_rate_optimize=None,
+        )
+
+        interval_ms = max(0.0, packet_interval_s * 1000.0)
+        rx_total_ms = max(0.0, rx_windows_per_uplink * rx_window_duration_ms)
+        sleep_ms = max(0.0, interval_ms - airtime_ms - rx_total_ms)
+
+        tx_current_ma = self._get_tx_current_ma(tx_power_dbm)
+        sleep_current_ma = self.profile.sleep_current_ua / 1000.0
+
+        tx_mj = EnergyModel.calculate_energy_mj(self.profile.voltage_v, tx_current_ma, airtime_ms)
+        rx_mj = EnergyModel.calculate_energy_mj(self.profile.voltage_v, self.profile.rx_current_ma, rx_total_ms)
+        sleep_mj = EnergyModel.calculate_energy_mj(self.profile.voltage_v, sleep_current_ma, sleep_ms)
+
+        total_mj = tx_mj + rx_mj + sleep_mj
+        return {
+            "airtime_ms": airtime_ms,
+            "interval_ms": interval_ms,
+            "tx_ms": airtime_ms,
+            "rx_ms": rx_total_ms,
+            "sleep_ms": sleep_ms,
+            "tx_current_ma": tx_current_ma,
+            "total_mj": total_mj,
+            "tx_mj": tx_mj,
+            "rx_mj": rx_mj,
+            "sleep_mj": sleep_mj,
+        }
+
+    def estimate_battery_life_years(
+        self,
+        battery_capacity_mah: float,
+        packet_interval_s: float,
+        payload_bytes: int,
+        spreading_factor: int,
+        bandwidth_khz: float = 125.0,
+        coding_rate_str: str = "4/5",
+        tx_power_dbm: float = 14.0,
+        rx_windows_per_uplink: int = 2,
+        rx_window_duration_ms: float = 128.0,
+    ) -> float:
+        """Estimate battery life in years from repeated LoRaWAN class A cycles."""
+        if battery_capacity_mah <= 0 or packet_interval_s <= 0:
+            return 0.0
+
+        cycle = self.calculate_cycle_consumption_mj(
+            packet_interval_s=packet_interval_s,
+            payload_bytes=payload_bytes,
+            spreading_factor=spreading_factor,
+            bandwidth_khz=bandwidth_khz,
+            coding_rate_str=coding_rate_str,
+            tx_power_dbm=tx_power_dbm,
+            rx_windows_per_uplink=rx_windows_per_uplink,
+            rx_window_duration_ms=rx_window_duration_ms,
+        )
+
+        energy_per_cycle_mj = max(1e-12, cycle["total_mj"])
+        cycles_per_day = 86400.0 / packet_interval_s
+        daily_energy_mj = energy_per_cycle_mj * cycles_per_day
+        daily_mah = daily_energy_mj / (self.profile.voltage_v * 3600.0)
+
+        if daily_mah <= 0:
+            return float("inf")
+
+        return (battery_capacity_mah / daily_mah) / 365.0
+
+    def estimate_with_rv_adjustment(self, **kwargs: Any) -> Dict[str, float]:
+        """Apply a bounded RV-style correction over the linear LoRaWAN cycle estimate."""
+        linear_years = self.estimate_battery_life_years(**kwargs)
+
+        cycle = self.calculate_cycle_consumption_mj(
+            packet_interval_s=kwargs["packet_interval_s"],
+            payload_bytes=kwargs["payload_bytes"],
+            spreading_factor=kwargs["spreading_factor"],
+            bandwidth_khz=kwargs.get("bandwidth_khz", 125.0),
+            coding_rate_str=kwargs.get("coding_rate_str", "4/5"),
+            tx_power_dbm=kwargs.get("tx_power_dbm", 14.0),
+            rx_windows_per_uplink=kwargs.get("rx_windows_per_uplink", 2),
+            rx_window_duration_ms=kwargs.get("rx_window_duration_ms", 128.0),
+        )
+
+        sleep_ratio = cycle["sleep_ms"] / max(1.0, cycle["interval_ms"])
+        tx_current_ma = cycle["tx_current_ma"]
+
+        recovery_gain = min(0.20, 0.05 + 0.15 * sleep_ratio)
+        rate_penalty = min(0.10, max(0.0, (tx_current_ma - 80.0) / 400.0))
+        rv_multiplier = max(0.85, min(1.25, 1.0 + recovery_gain - rate_penalty))
+
+        rv_years = linear_years * rv_multiplier
+        return {
+            "linear_years": linear_years,
+            "rv_years": rv_years,
+            "rv_gain_percent": (rv_multiplier - 1.0) * 100.0,
+            "rv_multiplier": rv_multiplier,
+        }
 
 
 # ═══════════════════════════════════════════════════════════════════════
