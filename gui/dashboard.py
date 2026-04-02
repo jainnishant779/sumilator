@@ -32,6 +32,7 @@ from PyQt5.QtGui import QFont, QColor
 import pyqtgraph as pg
 
 from gui.panels import PANEL_STYLE
+from gui.error_panel import ErrorPanel
 
 # ── Performance settings for PyQtGraph ──
 pg.setConfigOption('background', '#1a1a2e')
@@ -294,11 +295,20 @@ class ResultsDashboard(QWidget):
 
         self.tabs.addTab(self.per_device_tab, "🧩 Per-Device")
 
+        # ── Tab 7: Validation ──
+        self.validation_panel = ErrorPanel()
+        self.tabs.addTab(self.validation_panel, "⚠ Validation")
+
         # Data storage for time-series
         self.pdr_history: List[float] = []
         self.throughput_history: List[float] = []
         self.time_history: List[float] = []
         self.collision_times: List[float] = []
+
+    def show_validation_results(self, results: List[Dict[str, Any]]):
+        """Display validator outputs and focus validation tab."""
+        self.validation_panel.show_results(results)
+        self.tabs.setCurrentWidget(self.validation_panel)
 
     def update_metrics(self, metrics: Dict[str, Any]):
         """

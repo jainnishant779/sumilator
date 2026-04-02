@@ -40,12 +40,14 @@ from core.models import (
     WirelessTechnology, REAL_DEVICE_PROFILES,
 )
 from core.engine import SimulationEngine, SimulationThread
+from core.validator import ConfigValidator
 from gui.canvas import NetworkScene, NetworkView, DEVICE_COLORS
 from gui.panels import DevicePalette, ConnectionListPanel
 from gui.properties import PropertyPanel
 from gui.controls import SimulationControls
 from gui.dashboard import ResultsDashboard
 from gui.environment_dialog import EnvironmentDialog, EnvironmentSettings
+from gui.theme import apply_theme
 from utils.project import ProjectManager, DataExporter, LabManager
 
 
@@ -215,7 +217,7 @@ class LPSimMainWindow(QMainWindow):
         self._build_statusbar()
         self._connect_signals()
 
-        self.setStyleSheet(DARK_STYLE)
+        # App-level theme is applied in main() for consistent styling.
 
         # Update timer for status bar
         self._status_timer = QTimer()
@@ -395,6 +397,12 @@ class LPSimMainWindow(QMainWindow):
         env_act.triggered.connect(self._on_open_environment_settings)
         sim_menu.addAction(env_act)
 
+        validate_act = QAction("⚡ Validate Configuration", self)
+        validate_act.setShortcut("F6")
+        validate_act.setStatusTip("Run preflight validation and show actionable issues")
+        validate_act.triggered.connect(self._on_validate_configuration)
+        sim_menu.addAction(validate_act)
+
         # ── Labs menu ──
         labs_menu = menubar.addMenu("🧪 &Labs")
 
@@ -500,7 +508,7 @@ class LPSimMainWindow(QMainWindow):
         for label in [self.status_devices, self.status_connections,
                       self.status_runtime,
                       self.status_packets, self.status_pdr, self.status_energy]:
-            label.setStyleSheet("padding: 0 10px; color: #b0b0c0;")
+            label.setStyleSheet("padding: 0 10px; color: #616161;")
             self.status_bar.addPermanentWidget(label)
 
     # ═════════════════════════════════════════════════════════
@@ -865,6 +873,17 @@ class LPSimMainWindow(QMainWindow):
                               "Place at least one device on the canvas.")
             return
 
+        validation_results = self._run_preflight_validation(devices, connections)
+        errors = [r for r in validation_results if r.get("severity") == "error"]
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Configuration Errors",
+                "Fix validation errors before starting simulation."
+                "\nSee the Validation tab for details.",
+            )
+            return
+
         if self.sim_thread and self.sim_thread.isRunning():
             QMessageBox.information(self, "Simulation Running",
                                     "A simulation is already running.")
@@ -878,12 +897,20 @@ class LPSimMainWindow(QMainWindow):
         duration_ms = self.sim_controls.duration_spin.value() * 1000.0
         energy_tier = self.sim_controls.tier_combo.currentText()
 
-        self.engine.initialize(
-            devices, connections,
-            duration_ms=duration_ms,
-            energy_tier=energy_tier,
-            environment_settings=self.environment_settings.to_dict(),
-        )
+        try:
+            self.engine.initialize(
+                devices, connections,
+                duration_ms=duration_ms,
+                energy_tier=energy_tier,
+                environment_settings=self.environment_settings.to_dict(),
+            )
+        except ValueError as exc:
+            QMessageBox.critical(
+                self,
+                "Configuration Error",
+                f"Simulation configuration is invalid:\n{exc}",
+            )
+            return
 
         self.sim_thread = SimulationThread(self.engine)
         self.sim_controls.set_running_state(True)
@@ -952,6 +979,34 @@ class LPSimMainWindow(QMainWindow):
                 f"Environment updated: {self.environment_settings.environment}",
                 4000,
             )
+
+    def _on_validate_configuration(self):
+        devices, connections = self.scene.get_topology()
+        results = self._run_preflight_validation(devices, connections)
+
+        n_errors = sum(1 for r in results if r.get("severity") == "error")
+        n_warnings = sum(1 for r in results if r.get("severity") == "warning")
+
+        if n_errors == 0 and n_warnings == 0:
+            self.statusBar().showMessage("Configuration valid", 4000)
+        elif n_errors == 0:
+            self.statusBar().showMessage(f"Validation complete: {n_warnings} warning(s)", 5000)
+        else:
+            self.statusBar().showMessage(
+                f"Validation complete: {n_errors} error(s), {n_warnings} warning(s)",
+                6000,
+            )
+
+    def _run_preflight_validation(self, devices, connections):
+        """Run validator and push results into dashboard validation tab."""
+        results = ConfigValidator.validate_topology(
+            devices,
+            connections,
+            region=self.environment_settings.region,
+        )
+        as_dict = [r.to_dict() for r in results]
+        self.dashboard.show_validation_results(as_dict)
+        return as_dict
 
     # ═════════════════════════════════════════════════════════
     # FILE OPERATIONS
@@ -1471,22 +1526,7 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
-    # Dark palette
-    palette = QPalette()
-    palette.setColor(QPalette.Window, QColor(18, 18, 26))
-    palette.setColor(QPalette.WindowText, QColor(224, 224, 232))
-    palette.setColor(QPalette.Base, QColor(12, 12, 20))
-    palette.setColor(QPalette.AlternateBase, QColor(26, 26, 46))
-    palette.setColor(QPalette.ToolTipBase, QColor(26, 26, 46))
-    palette.setColor(QPalette.ToolTipText, QColor(224, 224, 232))
-    palette.setColor(QPalette.Text, QColor(224, 224, 232))
-    palette.setColor(QPalette.Button, QColor(42, 42, 74))
-    palette.setColor(QPalette.ButtonText, QColor(224, 224, 232))
-    palette.setColor(QPalette.BrightText, QColor(0, 188, 212))
-    palette.setColor(QPalette.Link, QColor(0, 188, 212))
-    palette.setColor(QPalette.Highlight, QColor(0, 188, 212))
-    palette.setColor(QPalette.HighlightedText, QColor(0, 0, 0))
-    app.setPalette(palette)
+    apply_theme(app)
 
     window = LPSimMainWindow()
     window.show()
