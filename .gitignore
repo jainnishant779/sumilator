@@ -1,0 +1,19 @@
+# Python cache and env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated simulator outputs
+results*.csv
+results*.json
+results_energy*.csv
+results_per_device*.csv
+research_results/
